@@ -49,14 +49,33 @@ uv run python -m rag.eval --mode generation --no-judge
 | **Hybrid RRF** (top-5, unreranked) | 50.0% | 80.0% | 86.7% | 0.675 |
 | **Hybrid + Cohere Rerank** (top-30 pool → top-5) | **90.0%** | **100.0%** | **100.0%** | **0.950** |
 
+#### Per-Query First Relevant Chunk Rank (`n=10`)
+
+| Query | BM25 | Vector | Hybrid RRF | Hybrid + Rerank |
+| :--- | :---: | :---: | :---: | :---: |
+| Exact (multi-chunk) | `#1` | `#1` | `#2` | **`#1`** |
+| Exact acronym | `#3` | `#1` | `#1` | **`#1`** |
+| Paraphrased | `miss` | `#3` | `miss` | **`#1`** |
+| Policy lookup | `#1` | `#1` | `#1` | **`#1`** |
+| Paraphrased workflow | `miss` | `#1` | `#1` | **`#1`** |
+| Acronym & role | `#2` | `#1` | `#2` | **`#1`** |
+| PTO notice rule | `#4` | `#1` | `#2` | `#2` |
+| Onboarding culture | `#1` | `#1` | `#1` | **`#1`** |
+| Process scope | `#1` | `#1` | `#1` | **`#1`** |
+| Security scope | `miss` | `#1` | `#4` | **`#1`** |
+
 ### 2. Generation, Citation & Faithfulness (`n=10` answerable)
 
-| Metric | Score |
-| :--- | ---: |
-| **Has valid citations** | 10/10 (**100.0%**) |
-| **Zero invalid citations** | 10/10 (**100.0%**) |
-| **Avg fact coverage** | **95.0%** |
-| **Faithful (LLM judge)** *(same-model judge)* | 10/10 (**100.0%**) |
+| Metric | Before (`enable_thinking=True`) | After (`enable_thinking=False`) |
+| :--- | ---: | ---: |
+| **Has valid citations** | 2/10 (20.0%) | **10/10 (100.0%)** |
+| **Zero invalid citations** | 10/10 (100.0%) | **10/10 (100.0%)** |
+| **Avg fact coverage** | 30.0% | **95.0%** |
+| **Faithful (LLM judge)** *(same-model judge)* | 0/10 (0.0%) | **10/10 (100.0%)** |
+| **Abstention accuracy** (`n=3` unanswerable) | 2/3 (66.7%) | **3/3 (100.0%)** |
+| **Full eval runtime** (`--mode all`) | 10m 20s | **5m 45s** |
+
+*(Note: only `PTO notice rule` scored `50%` on exact keyword fact coverage while still passing `faithful=yes`. With `enable_thinking=False` disabled, local `gemma-4-E2B` stopped exhausting `max_tokens` inside hidden `reasoning_content` tokens before outputting `content`.)*
 
 ### 3. Abstention / Refusal Accuracy (`n=3` unanswerable)
 
@@ -67,7 +86,14 @@ uv run python -m rag.eval --mode generation --no-judge
 | Out-of-corpus (desk budget) | 0.0546 | `confidence_gate` |
 | **Overall abstained cleanly** | — | **3/3 (100.0%)** |
 
-> **Real-world debugging win:** Running the generation eval caught that `gemma-4-E2B` on `llama-server` emits hidden `reasoning_content` tokens by default, which silently exhausted `max_tokens` before outputting `content` (initially causing `2/10` cited answers and `0/10` judge parses). Setting `extra_body={"chat_template_kwargs": {"enable_thinking": False}}` in `src/rag/llm.py` jumped cited answers from **20% → 100%**, faithfulness from **0% → 100%**, abstention from **66.7% → 100%**, and cut eval runtime roughly in half.
+## Key Learnings
+
+1. **Section-aware chunking & `enriched_text` prevent orphan chunks.** Real Markdown docs contain YAML frontmatter, long lists/tables, fenced code blocks, and Hugo shortcodes (`{{< label ... >}}`). Stripping noise, splitting on headings with `Parent > Child` breadcrumbs, and indexing `"{title} | {section}\n\n{text}"` kept chunks focused (304 chunks, median 665 chars) while preserving full citation metadata.
+2. **BM25 and dense vectors solve different halves of retrieval.** On the multi-chunk *Code Purple* question, BM25 found duration (`#000`, 18 months) while Pinecone found project limits (`#005`) — neither alone had both in its top 3. On paraphrased queries (*isolated teammate*, *vacation days before PTO*), BM25 missed completely while Cohere's asymmetric embeddings (`search_document` vs. `search_query`) found the exact policy sections.
+3. **RRF is a recall-preserving merger, not a final ranker.** Raw scores aren't comparable (BM25 `10–18` vs. cosine `0.34–0.61`), so RRF merges ranks cleanly. However, unweighted RRF rewards two-list consensus over single-retriever stars — causing unreranked top-5 RRF (`MRR@5 = 0.675`) to trail Vector alone (`0.933`). Passing a wider **top-30 RRF pool** into **Cohere `rerank-v3.5`** lets the cross-encoder read `(query, chunk)` jointly, rescuing single-retriever hits (`Code Purple > Timeline`, `sync-vs-async-culture#003`), kicking out false positives (`Mobile Messaging`), and reaching **100% Recall@5 / 0.950 MRR@5**.
+4. **Defense-in-depth abstention cuts both hallucinations and latency.** Combining a calibrated reranker threshold (`min_rerank_score=0.10`) with a strict refusal prompt caught 3/3 unanswerable queries: very low relevance (`0.0546` desk budget) exited early via `confidence_gate` without even calling the LLM, while borderline scores (`0.11–0.13` dress code, 401k) were refused by Gemma.
+5. **Local `gemma-4-E2B` needs explicit runtime guardrails.** Use `temperature=0.0` for factual grounding and reproducible evals, cap `max_tokens` (`300` answers / `96` judge) with client timeouts (`120s`) to prevent runaway CPU loops, and pass `extra_body={"chat_template_kwargs": {"enable_thinking": False}}` so hidden `reasoning_content` tokens don't starve `max_tokens` and return empty `content=""`.
+6. **Combine deterministic checks with LLM-as-judge — and watch for judge bias.** Deterministic checks (`parse_citations`, keyword fact coverage, `min_rerank_score` gating) give fast, reliable regression signals, while LLM-as-judge checks faithfulness against full context. Using the same 2B model as both generator and judge can be lenient, so production evals should swap in a stronger separate judge model and expand beyond `n=13`.
 
 ## Quickstart
 
