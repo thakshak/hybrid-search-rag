@@ -15,7 +15,9 @@ An iterative, hands-on learning project that builds a **Hybrid Search RAG** syst
                                         Cohere Rerank (rerank-v3.5)
                                               top 4–5 chunks
                                                     │
-                                        Local Gemma 4 E2B (temp=0.0)
+                                        Confidence Gate (score >= 0.10)
+                                                    │
+                              Local Gemma 4 E2B (temp=0.0, enable_thinking=False)
                                                     │
                                   Grounded answer + validated [1], [2] citations
 ```
@@ -28,18 +30,44 @@ An iterative, hands-on learning project that builds a **Hybrid Search RAG** syst
 - **Vector Database:** Pinecone Serverless
 - **API & Tooling:** Python 3.13, `uv`, FastAPI, `uvicorn`
 
-## Benchmark (`uv run python -m rag.eval`)
+## Evals (`uv run python -m rag.eval`)
 
-Measured across 6 handbook queries spanning exact acronyms, multi-chunk policy questions, and paraphrased workflows (`k=5`, 304 chunks):
+Run the full 13-query suite (10 answerable + 3 unanswerable) or target a single mode:
+
+```bash
+uv run python -m rag.eval --mode all          # retrieval + generation + judge + abstention
+uv run python -m rag.eval --mode retrieval    # retrieval only (fast, no local LLM needed)
+uv run python -m rag.eval --mode generation --no-judge
+```
+
+### 1. 4-Stage Retrieval (`k=5, n=10` answerable queries)
 
 | Stage | Hit@1 | Hit@3 | Recall@5 | MRR@5 |
 | :--- | ---: | ---: | ---: | ---: |
-| **BM25** | 33.3% | 66.7% | 47.2% | 0.472 |
-| **Vector** (Cohere + Pinecone) | 83.3% | 100.0% | 86.1% | 0.889 |
-| **Hybrid RRF** (top-5, unreranked) | 50.0% | 83.3% | 77.8% | 0.667 |
-| **Hybrid + Cohere Rerank** (top-30 pool → top-5) | **100.0%** | **100.0%** | **100.0%** | **1.000** |
+| **BM25** | 40.0% | 60.0% | 58.3% | 0.508 |
+| **Vector** (Cohere + Pinecone) | 90.0% | 100.0% | 91.7% | 0.933 |
+| **Hybrid RRF** (top-5, unreranked) | 50.0% | 80.0% | 86.7% | 0.675 |
+| **Hybrid + Cohere Rerank** (top-30 pool → top-5) | **90.0%** | **100.0%** | **100.0%** | **0.950** |
 
-> **Key takeaway:** Unreranked RRF (`top-5`) can actually trail dense search alone because it rewards consensus across both lists over strong single-retriever hits. Keeping a wider **top-30 RRF pool** and passing it through **Cohere Rerank** gives the cross-encoder both BM25 exact hits and semantic stars — reaching **100% Hit@1 / Recall@5 / MRR@5** on this eval set. *(Small sample `n=6` — expand `EVAL_CASES` in `src/rag/eval.py` for stricter regression testing.)*
+### 2. Generation, Citation & Faithfulness (`n=10` answerable)
+
+| Metric | Score |
+| :--- | ---: |
+| **Has valid citations** | 10/10 (**100.0%**) |
+| **Zero invalid citations** | 10/10 (**100.0%**) |
+| **Avg fact coverage** | **95.0%** |
+| **Faithful (LLM judge)** *(same-model judge)* | 10/10 (**100.0%**) |
+
+### 3. Abstention / Refusal Accuracy (`n=3` unanswerable)
+
+| Query | Top Rerank Score | Outcome |
+| :--- | ---: | :--- |
+| Off-topic (dress code) | 0.1143 | `llm_refusal` |
+| Out-of-corpus (401k) | 0.1315 | `llm_refusal` |
+| Out-of-corpus (desk budget) | 0.0546 | `confidence_gate` |
+| **Overall abstained cleanly** | — | **3/3 (100.0%)** |
+
+> **Real-world debugging win:** Running the generation eval caught that `gemma-4-E2B` on `llama-server` emits hidden `reasoning_content` tokens by default, which silently exhausted `max_tokens` before outputting `content` (initially causing `2/10` cited answers and `0/10` judge parses). Setting `extra_body={"chat_template_kwargs": {"enable_thinking": False}}` in `src/rag/llm.py` jumped cited answers from **20% → 100%**, faithfulness from **0% → 100%**, abstention from **66.7% → 100%**, and cut eval runtime roughly in half.
 
 ## Quickstart
 
@@ -67,8 +95,8 @@ uv run python -m rag.vector_store --index
 uv run python -m rag.hybrid
 uv run python -m rag.reranker
 
-# 8. Run the 4-stage retrieval benchmark
-uv run python -m rag.eval
+# 8. Run the full retrieval + generation + abstention eval suite
+uv run python -m rag.eval --mode all
 
 # 9. Ask a question end-to-end with inline citations (requires `run-gemma-local`)
 uv run python -m rag.pipeline "What is the max duration and project limit for Code Purple?"
@@ -85,4 +113,4 @@ uv run uvicorn rag.api:app --reload
 - [x] **Stage 3:** Pinecone Serverless vector store with Cohere embeddings (`src/rag/vector_store.py`)
 - [x] **Stage 4:** Hybrid Search with Reciprocal Rank Fusion (`src/rag/hybrid.py`)
 - [x] **Stage 5:** Cohere Reranking (`src/rag/reranker.py`)
-- [x] **Stage 6:** Grounded generation with inline citation validation (`src/rag/pipeline.py`), FastAPI service (`src/rag/api.py`), and 4-stage retrieval benchmark (`src/rag/eval.py`)
+- [x] **Stage 6:** Grounded generation with inline citation validation (`src/rag/pipeline.py`), FastAPI service (`src/rag/api.py`), and 13-query retrieval + citation + faithfulness + abstention eval suite (`src/rag/eval.py`)

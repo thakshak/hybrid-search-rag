@@ -118,7 +118,7 @@ class RAGPipeline:
         candidate_k: int = 20,
         rrf_top_k: int = 30,
         rerank_top_n: int = 4,
-        min_rerank_score: float = 0.05,
+        min_rerank_score: float = 0.10,
     ) -> None:
         self.hybrid = hybrid
         self.reranker = reranker
@@ -137,23 +137,13 @@ class RAGPipeline:
         reranker = CohereReranker()
         return cls(hybrid=hybrid, reranker=reranker)
 
-    def ask(
+    def generate_from_context(
         self,
         question: str,
-        top_n: int | None = None,
+        reranked: list[SearchResult],
         stream: bool = False,
     ) -> RAGResponse:
-        """Retrieve, rerank, generate a grounded answer, and validate inline citations."""
-        candidates = self.hybrid.search(
-            question,
-            top_k=self.rrf_top_k,
-            candidate_k=self.candidate_k,
-        )
-        reranked = self.reranker.rerank(
-            question,
-            candidates,
-            top_n=top_n or self.rerank_top_n,
-        )
+        """Apply confidence gating, generate a grounded answer, and validate citations."""
         sources = _to_citations(reranked)
 
         # Confidence gate: refuse before calling the LLM if nothing looks relevant.
@@ -177,6 +167,7 @@ class RAGPipeline:
             prompt,
             system_prompt=SYSTEM_PROMPT,
             temperature=0.0,
+            max_tokens=300,
             stream=stream,
         )
         cited, invalid = parse_citations(answer, len(reranked))
@@ -188,6 +179,25 @@ class RAGPipeline:
             invalid_citations=invalid,
             sources=sources,
         )
+
+    def ask(
+        self,
+        question: str,
+        top_n: int | None = None,
+        stream: bool = False,
+    ) -> RAGResponse:
+        """Retrieve, rerank, generate a grounded answer, and validate inline citations."""
+        candidates = self.hybrid.search(
+            question,
+            top_k=self.rrf_top_k,
+            candidate_k=self.candidate_k,
+        )
+        reranked = self.reranker.rerank(
+            question,
+            candidates,
+            top_n=top_n or self.rerank_top_n,
+        )
+        return self.generate_from_context(question, reranked, stream=stream)
 
 
 def main() -> None:
